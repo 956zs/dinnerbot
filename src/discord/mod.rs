@@ -5,13 +5,13 @@ mod commands;
 mod events;
 mod votes;
 
-use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use poise::serenity_prelude as serenity;
 use tracing::{error, info, warn};
+use votes::VoteTable;
 
 use crate::clock::LocalTime;
 use crate::config::Config;
@@ -24,7 +24,6 @@ use crate::recent::RecentPicks;
 use crate::reply::{self, Asker, Reply, Situation};
 use crate::rng::SplitMix64;
 use crate::store::Store;
-use crate::vote::Vote;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Context<'a> = poise::Context<'a, BotState, Error>;
@@ -35,18 +34,6 @@ pub const DISMISS_EMOJI: &str = "❌";
 const LEDGER_CAPACITY: usize = 2_048;
 const RECENT_PER_CHANNEL: usize = 5;
 const RECENT_MAX_CHANNELS: usize = 4_096;
-
-/// A vote that is still open. Votes are keyed by channel: one per channel.
-pub(crate) struct ActiveVote {
-    vote: Vote,
-    /// `None` while the vote message is still being posted.
-    message_id: Option<u64>,
-    /// Held while a press or the close is talking to Discord, so updates
-    /// reach the message in order and a late press cannot hide the result.
-    gate: Arc<tokio::sync::Mutex<()>>,
-}
-
-type Votes = Arc<Mutex<HashMap<u64, ActiveVote>>>;
 
 /// Longest wait for a clean disconnect; closing one shard may take 5 seconds.
 const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(6);
@@ -61,7 +48,7 @@ pub struct BotState {
     ledger: Mutex<ReplyLedger>,
     recent: Mutex<RecentPicks>,
     store: Mutex<Store>,
-    votes: Votes,
+    votes: Arc<Mutex<VoteTable>>,
 }
 
 /// Who is asking, and where.
@@ -213,7 +200,7 @@ impl BotState {
 
     /// See [`ReplyLedger::message_deleted`].
     fn message_deleted(&self, message_id: u64) -> Option<ReplyRecord> {
-        lock(&self.votes).retain(|_, active| active.message_id != Some(message_id));
+        lock(&self.votes).message_deleted(message_id);
         lock(&self.ledger).message_deleted(message_id)
     }
 }
