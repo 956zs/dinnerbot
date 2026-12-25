@@ -107,7 +107,28 @@ const FOOD_HINTS: &[&str] = &[
     "餅", "排", "壽司", "披薩", "炸", "烤", "滷", "丼", "粉", "粿", "糕", "捲", "卷", "串", "燒", "沙拉", "三明治",
     "便當", "咖哩", "豆腐", "餛飩", "吐司", "薯條", "麥當勞", "肯德基", "摩斯", "鹽酥雞", "關東煮", "熱炒",
     "點心", "甜點", "早午餐", "冰", "茶", "咖啡", "粽", "飯糰", "麻辣燙", "蚵仔煎", "甜不辣", "沙威瑪", "熱狗",
-    "大麥克", "自助餐", "超商", "超市", "好市多",
+    "大麥克", "自助餐", "超商", "超市", "好市多", "必勝客", "達美樂", "鼎泰豐", "海底撈", "吉野家", "八方雲集",
+    "薩莉亞", "大家樂", "料理", "吃到飽",
+];
+
+/// Places and styles that name a meal only on their own: 泰式按摩 and
+/// 全家出門 are no food.
+#[rustfmt::skip]
+const FOOD_NAMES: &[&str] = &[
+    "全家", "小七", "7-11", "711", "夜市", "韓式", "泰式", "日式", "中式", "港式", "美式", "義式",
+];
+
+/// Words that only share a character with a dish.
+const NOT_DISHES: &[&str] = &[
+    "面對面",
+    "外面",
+    "前面",
+    "後面",
+    "對面",
+    "裡面",
+    "見面",
+    "排隊",
+    "發燒",
 ];
 
 /// Laughter and tears typed as letters. They follow a question, never a dish.
@@ -161,6 +182,13 @@ pub fn is_particles(word: &str) -> bool {
         rest = shorter;
     }
     rest.is_empty()
+}
+
+/// True for 我家牛排 and 大家樂, which begin like a sentence about someone.
+pub fn starts_with_known_name(text: &str) -> bool {
+    NAMES_WITH_CUT_WORDS
+        .iter()
+        .any(|name| text.starts_with(name))
 }
 
 /// Removes whitespace, trailing clauses, fillers and particles around a food.
@@ -412,7 +440,19 @@ fn validate_name(food: &str) -> Result<(), FoodRejection> {
 /// A rough check that a phrase names a dish, used where there is no "吃"
 /// to go on ("晚餐火鍋還是拉麵").
 pub fn looks_like_food(text: &str) -> bool {
-    FOOD_HINTS.iter().any(|hint| text.contains(hint))
+    let rest = NOT_DISHES
+        .iter()
+        .fold(text.to_owned(), |rest, word| rest.replace(word, ""));
+    FOOD_NAMES.contains(&text) || FOOD_HINTS.iter().any(|hint| rest.contains(hint))
+}
+
+/// True for a name in Latin letters such as KFC, but not for "18" or "XD".
+pub fn is_latin_name(text: &str) -> bool {
+    let name = fold(text);
+    name.is_ascii()
+        && name.contains(|c: char| c.is_ascii_alphabetic())
+        && !starts_with_reaction(text)
+        && validate_food(text).is_ok()
 }
 
 pub fn has_option_separator(text: &str) -> bool {
@@ -756,6 +796,32 @@ mod tests {
         assert!(!looks_like_food("看電影"));
         assert!(!looks_like_food("晴天"));
         assert!(!looks_like_food(""));
+        for name in ["全家", "韓式", "韓式料理", "7-11", "必勝客", "吃到飽"] {
+            assert!(looks_like_food(name), "{name}");
+        }
+        for text in ["全家出門", "泰式按摩", "外面在下雨", "要排隊", "面對面取"]
+        {
+            assert!(!looks_like_food(text), "{text}");
+        }
+        assert!(looks_like_food("外面的牛肉麵"));
+    }
+
+    #[test]
+    fn latin_names_need_a_letter_and_no_reaction() {
+        for name in ["KFC", "PizzaHut", "M&M", "7-Eleven", "ＫＦＣ"] {
+            assert!(is_latin_name(name), "{name}");
+        }
+        for text in ["", "18", "A", "XD", "QQ", "MOS漢堡", "@here", "<@1>"] {
+            assert!(!is_latin_name(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn known_names_may_begin_with_a_person() {
+        assert!(starts_with_known_name("我家牛排"));
+        assert!(starts_with_known_name("大家樂"));
+        assert!(!starts_with_known_name("我家附近"));
+        assert!(!starts_with_known_name(""));
     }
 
     #[test]
