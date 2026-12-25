@@ -22,6 +22,9 @@ const CUT_WORDS: &[&str] = &[
     "很", "好吃", "真的", "有夠",
 ];
 
+/// Names that begin with a cut word: the steak house 我家牛排.
+const NAMES_WITH_CUT_WORDS: &[&str] = &["我家牛排", "大家樂"];
+
 /// Fillers that may precede the food: "要不要吃個火鍋", "還是要吃拉麵".
 #[rustfmt::skip]
 const LEADING_FILLERS: &[&str] = &[
@@ -71,7 +74,7 @@ const QUESTION_WORDS: &[&str] = &["什麼", "甚麼", "什么", "啥", "哪"];
 /// Answers that decline instead of naming a food: "火鍋還是不要".
 #[rustfmt::skip]
 const DISMISSIVE: &[&str] = &[
-    "不要", "不吃", "都不要", "算了", "都可以", "都好", "都行", "隨便",
+    "不要", "不吃", "都不要", "算了", "都可以", "都好", "都行", "隨便", "改天", "改天再說", "下次", "下次再說",
 ];
 
 /// Things people "eat" in Chinese idioms or jokes that are not food.
@@ -103,7 +106,14 @@ const FOOD_HINTS: &[&str] = &[
     "飯", "麵", "面", "鍋", "雞", "鴨", "豬", "牛", "羊", "魚", "蝦", "肉", "蛋", "堡", "湯", "餃", "粥", "包",
     "餅", "排", "壽司", "披薩", "炸", "烤", "滷", "丼", "粉", "粿", "糕", "捲", "卷", "串", "燒", "沙拉", "三明治",
     "便當", "咖哩", "豆腐", "餛飩", "吐司", "薯條", "麥當勞", "肯德基", "摩斯", "鹽酥雞", "關東煮", "熱炒",
-    "點心", "甜點", "早午餐", "冰", "茶", "咖啡", "粽", "飯糰",
+    "點心", "甜點", "早午餐", "冰", "茶", "咖啡", "粽", "飯糰", "麻辣燙", "蚵仔煎", "甜不辣", "沙威瑪", "熱狗",
+    "大麥克", "自助餐", "超商", "超市", "好市多",
+];
+
+/// Laughter and tears typed as letters. They follow a question, never a dish.
+#[rustfmt::skip]
+const REACTIONS: &[&str] = &[
+    "XD", "Xd", "xD", "xd", "QQ", "qq", "QAQ", "LOL", "lol", "www", "哈哈", "呵呵", "嗚嗚", "笑死",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,14 +147,25 @@ pub struct Cleaned {
     pub cut: bool,
 }
 
+/// Removes one particle from the end of `text`.
+fn strip_particle(text: &str) -> Option<(&str, &'static str)> {
+    TRAILING
+        .iter()
+        .find_map(|tail| text.strip_suffix(tail).map(|rest| (rest, *tail)))
+}
+
+/// True for a word that only finishes the one before it: 啊, 好嗎, 了沒.
+pub fn is_particles(word: &str) -> bool {
+    let mut rest = word;
+    while let Some((shorter, _)) = strip_particle(rest) {
+        rest = shorter;
+    }
+    rest.is_empty()
+}
+
 /// Removes whitespace, trailing clauses, fillers and particles around a food.
 pub fn clean_food(raw: &str) -> Cleaned {
     let mut text: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
-
-    let cut_at = CUT_WORDS.iter().filter_map(|word| text.find(word)).min();
-    if let Some(cut) = cut_at {
-        text.truncate(cut);
-    }
 
     let mut start = 0;
     while let Some(filler) = LEADING_FILLERS
@@ -155,6 +176,18 @@ pub fn clean_food(raw: &str) -> Cleaned {
     }
     text.drain(..start);
 
+    let name = NAMES_WITH_CUT_WORDS
+        .iter()
+        .find(|name| text.starts_with(*name))
+        .map_or(0, |name| name.len());
+    let cut_at = CUT_WORDS
+        .iter()
+        .filter_map(|word| text[name..].find(word))
+        .min();
+    if let Some(cut) = cut_at {
+        text.truncate(name + cut);
+    }
+
     // "吃到飽" is a buffet, and the 吃 was consumed by the parser.
     if text.starts_with("到飽") {
         text.insert(0, '吃');
@@ -163,10 +196,10 @@ pub fn clean_food(raw: &str) -> Cleaned {
     let mut completed = false;
     let mut question = false;
     let mut strip_trailing = |text: &mut String| {
-        while let Some(tail) = TRAILING.iter().find(|tail| text.ends_with(*tail)) {
-            completed |= COMPLETED_MARKERS.contains(tail);
-            question |= QUESTION_MARKERS.contains(tail);
-            text.truncate(text.len() - tail.len());
+        while let Some((rest, tail)) = strip_particle(text) {
+            completed |= COMPLETED_MARKERS.contains(&tail);
+            question |= QUESTION_MARKERS.contains(&tail);
+            text.truncate(rest.len());
         }
     };
     strip_trailing(&mut text);
@@ -189,6 +222,83 @@ pub fn clean_food(raw: &str) -> Cleaned {
         question,
         cut: cut_at.is_some() || comment_at.is_some(),
     }
+}
+
+/// What follows 吃, cleaned: one food, or the options of "火鍋還是拉麵".
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Phrase {
+    /// The parts between separators, without empty ones. Not validated yet.
+    pub parts: Vec<String>,
+    /// See [`Cleaned`].
+    pub completed: bool,
+    pub question: bool,
+    pub cut: bool,
+}
+
+impl Phrase {
+    /// The foods to choose from, validated and each only once.
+    pub fn options(&self) -> Result<Vec<String>, FoodRejection> {
+        collect_options(&self.parts, validate_food).map_err(|refused| refused.reason)
+    }
+}
+
+/// Splits a phrase from chat at its option separators and cleans every part.
+pub fn clean_phrase(raw: &str) -> Phrase {
+    let mut phrase = Phrase::default();
+    for part in split_options(raw) {
+        let cleaned = clean_food(&part);
+        // Before the flags: the 了 of 算了 does not mean "already eaten".
+        if let Some(word) = DISMISSIVE
+            .iter()
+            .find(|word| part == **word || cleaned.text == **word)
+        {
+            phrase.parts.push((*word).to_owned());
+            continue;
+        }
+        phrase.completed |= cleaned.completed;
+        phrase.question |= cleaned.question;
+        // "火鍋還是超商" offers two options, "火鍋還是超貴" is a comment.
+        let is_comment = !phrase.parts.is_empty()
+            && cleaned.text.starts_with(COMMENT_CHARS)
+            && !looks_like_food(&cleaned.text);
+        if !cleaned.text.is_empty() && !is_comment {
+            phrase.parts.push(cleaned.text);
+        }
+        // After a comment 還是 means "still": "火鍋真的還是太貴".
+        if cleaned.cut || is_comment {
+            phrase.cut = true;
+            break;
+        }
+    }
+    phrase
+}
+
+/// Drops a reaction right after an open question: "什麼😂", "什麼<@id>",
+/// "什麼XD". A named food is left as it is and refused later.
+pub fn without_reaction(phrase: &str) -> &str {
+    let reaction = phrase
+        .char_indices()
+        .map(|(index, _)| index)
+        .find(|index| starts_with_reaction(&phrase[*index..]));
+    match reaction {
+        Some(index)
+            if generic_kind(&clean_food(&phrase[..index]).text) == Some(Generic::Question) =>
+        {
+            &phrase[..index]
+        }
+        _ => phrase,
+    }
+}
+
+/// Emoji, mentions and other symbols, or laughter. A closing quote means the
+/// question is only quoted, and a separator that options follow.
+pub fn starts_with_reaction(text: &str) -> bool {
+    REACTIONS.iter().any(|reaction| text.starts_with(reaction))
+        || (!starts_with_separator(text)
+            && text
+                .chars()
+                .next()
+                .is_some_and(|c| !is_food_char(c) && !"」』”’\"".contains(c)))
 }
 
 /// Tells whether the phrase asks for a suggestion: 什麼, 點什麼, 啥東西, 飯...
@@ -257,19 +367,32 @@ pub fn is_safe_food_text(text: &str, max_chars: usize) -> bool {
     length > 0 && length <= max_chars && text.chars().all(is_food_char)
 }
 
-/// Checks that a cleaned food name is safe and sensible to echo back.
+/// Checks that a food name cleaned from chat is safe and sensible to echo.
 pub fn validate_food(food: &str) -> Result<(), FoodRejection> {
+    validate_name(food)?;
+    if NOT_FOOD_PREFIXES
+        .iter()
+        .any(|prefix| food.starts_with(prefix))
+    {
+        return Err(FoodRejection::NotFood);
+    }
+    Ok(())
+}
+
+/// The checks that also hold for a name typed into a command. Only
+/// [`FoodRejection::UnsafeCharacter`] means that it must not be echoed.
+fn validate_name(food: &str) -> Result<(), FoodRejection> {
     if food.is_empty() {
         return Err(FoodRejection::Empty);
     }
     if is_generic(food) {
         return Err(FoodRejection::Generic);
     }
-    if food.chars().count() > MAX_FOOD_CHARS {
-        return Err(FoodRejection::TooLong);
-    }
     if !food.chars().all(is_food_char) {
         return Err(FoodRejection::UnsafeCharacter);
+    }
+    if food.chars().count() > MAX_FOOD_CHARS {
+        return Err(FoodRejection::TooLong);
     }
     // A lone Latin letter or digit is a typo or a fragment, not a dish.
     if food.chars().count() < 2 && food.is_ascii() {
@@ -280,9 +403,6 @@ pub fn validate_food(food: &str) -> Result<(), FoodRejection> {
         || NOT_FOOD_SUFFIXES
             .iter()
             .any(|suffix| food.ends_with(suffix))
-        || NOT_FOOD_PREFIXES
-            .iter()
-            .any(|prefix| food.starts_with(prefix))
     {
         return Err(FoodRejection::NotFood);
     }
@@ -301,34 +421,103 @@ pub fn has_option_separator(text: &str) -> bool {
         .any(|separator| text.contains(separator))
 }
 
-/// Splits "火鍋還是拉麵" (or "火鍋 拉麵") into cleaned, validated, unique options.
-///
-/// Generic and declining parts such as "還是什麼" or "還是不要" are dropped.
-/// Any part that is unsafe, too long or not food rejects the whole list, so
-/// nothing odd gets echoed.
-pub fn parse_options(text: &str) -> Result<Vec<String>, FoodRejection> {
+pub fn starts_with_separator(text: &str) -> bool {
+    OPTION_SEPARATORS
+        .iter()
+        .any(|separator| text.starts_with(separator))
+}
+
+pub fn ends_with_separator(text: &str) -> bool {
+    OPTION_SEPARATORS
+        .iter()
+        .any(|separator| text.ends_with(separator))
+}
+
+/// The raw parts between option separators and spaces; some may be empty.
+pub fn split_options(text: &str) -> Vec<String> {
     let mut normalized = text.to_owned();
     for separator in OPTION_SEPARATORS {
         normalized = normalized.replace(separator, "\n");
     }
+    normalized
+        .split(char::is_whitespace)
+        .map(str::to_owned)
+        .collect()
+}
 
+/// An option that cannot be used, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused {
+    pub name: String,
+    pub reason: FoodRejection,
+}
+
+/// Validates options and drops repeats.
+///
+/// Open and declining parts such as "還是什麼" or "還是不要" are dropped. 飯
+/// counts as a dish next to another option: "飯還是麵". Any part that is
+/// unsafe, too long or not food rejects the whole list, so nothing odd gets
+/// echoed.
+fn collect_options(
+    parts: &[String],
+    validate: fn(&str) -> Result<(), FoodRejection>,
+) -> Result<Vec<String>, Refused> {
     let mut options: Vec<String> = Vec::new();
-    for part in normalized.split(char::is_whitespace) {
-        let cleaned = clean_food(part).text;
-        if DISMISSIVE.contains(&cleaned.as_str()) {
+    for part in parts {
+        if DISMISSIVE.contains(&part.as_str()) {
             continue;
         }
-        match validate_food(&cleaned) {
-            Ok(()) => {
-                if !options.contains(&cleaned) {
-                    options.push(cleaned);
-                }
+        match validate(part) {
+            Ok(()) => {}
+            Err(FoodRejection::Generic) if generic_kind(part) == Some(Generic::Meal) => {}
+            Err(FoodRejection::Empty | FoodRejection::Generic) => continue,
+            Err(reason) => {
+                return Err(Refused {
+                    name: part.clone(),
+                    reason,
+                })
             }
-            Err(FoodRejection::Empty | FoodRejection::Generic) => {}
-            Err(rejection) => return Err(rejection),
+        }
+        if !options.iter().any(|option| fold(option) == fold(part)) {
+            options.push(part.clone());
         }
     }
+    if options.len() == 1 && is_generic(&options[0]) {
+        options.clear();
+    }
     Ok(options)
+}
+
+/// Splits "火鍋還是拉麵" from chat into cleaned, validated, unique options.
+pub fn parse_options(text: &str) -> Result<Vec<String>, FoodRejection> {
+    clean_phrase(text).options()
+}
+
+/// Splits what a user typed into a command into unique options.
+///
+/// The names are meant as they are, so 我家牛排 and 好多蛋三明治 stay whole.
+/// Only 吃 in front and question words at the end ("火鍋好嗎？") are removed.
+pub fn parse_typed_options(text: &str) -> Result<Vec<String>, Refused> {
+    let names: Vec<String> = split_options(text)
+        .iter()
+        .map(|part| typed_name(part).to_owned())
+        .collect();
+    collect_options(&names, validate_name)
+}
+
+fn typed_name(part: &str) -> &str {
+    let mut name = part.trim_end_matches(['?', '？']);
+    while let Some((rest, tail)) = strip_particle(name) {
+        if !QUESTION_MARKERS.contains(&tail) {
+            break;
+        }
+        name = rest;
+    }
+    ["要吃", "想吃", "去吃", "來吃", "吃"]
+        .iter()
+        .find_map(|verb| name.strip_prefix(verb))
+        .filter(|rest| !rest.starts_with("到飽"))
+        .unwrap_or(name)
 }
 
 /// Checks text from the data file before it is used in replies: no markup,
@@ -595,6 +784,153 @@ mod tests {
         assert_eq!(parse_options("火鍋還是不要"), Ok(strings(&["火鍋"])));
         assert_eq!(parse_options("火鍋或隨便"), Ok(strings(&["火鍋"])));
         assert_eq!(parse_options(""), Ok(vec![]));
+    }
+
+    #[test]
+    fn clean_keeps_names_that_begin_with_a_cut_word() {
+        assert_eq!(cleaned("我家牛排"), "我家牛排");
+        assert_eq!(cleaned("吃我家牛排好了"), "我家牛排");
+        assert_eq!(cleaned("我家牛排但是好貴"), "我家牛排");
+        assert_eq!(cleaned("火鍋我家附近有一間"), "火鍋");
+        assert!(clean_food("我不知道").cut);
+    }
+
+    #[test]
+    fn parse_options_keeps_names_that_begin_like_a_comment() {
+        for (first, second) in [
+            ("麥當勞", "超商"),
+            ("火鍋", "好市多"),
+            ("火鍋", "我家牛排"),
+            ("飯", "麵"),
+        ] {
+            assert_eq!(
+                parse_options(&format!("{first}還是{second}呢")),
+                Ok(strings(&[first, second]))
+            );
+            assert_eq!(
+                parse_options(&format!("{second}還是{first}呢")),
+                Ok(strings(&[second, first]))
+            );
+        }
+        assert_eq!(
+            parse_options("火鍋好還是拉麵好"),
+            Ok(strings(&["火鍋", "拉麵"]))
+        );
+    }
+
+    #[test]
+    fn parse_options_stops_at_a_comment() {
+        for text in [
+            "火鍋但是不知道去台北還是新竹",
+            "火鍋真的還是太貴",
+            "火鍋我還是覺得好貴",
+            "火鍋還是我覺得好貴",
+            "火鍋還是很貴",
+            "火鍋還是超貴",
+            "火鍋還是好餓",
+        ] {
+            assert_eq!(parse_options(text), Ok(strings(&["火鍋"])), "{text}");
+        }
+    }
+
+    #[test]
+    fn clean_phrase_flags_the_whole_phrase() {
+        let phrase = clean_phrase("麥當勞還是超商嗎");
+        assert_eq!(phrase.parts, strings(&["麥當勞", "超商"]));
+        assert!(phrase.question && !phrase.completed && !phrase.cut);
+        assert!(clean_phrase("火鍋了沒").completed);
+        assert!(!clean_phrase("火鍋還是算了").completed);
+        assert!(clean_phrase("很飽").cut);
+        assert_eq!(clean_phrase(""), Phrase::default());
+    }
+
+    #[test]
+    fn reactions_are_dropped_only_after_an_open_question() {
+        for text in ["什麼😂", "什麼<@1>", "什麼XD", "什麼哈哈", "什麼好呢=="] {
+            let kept = without_reaction(text);
+            assert_eq!(generic_kind(&cleaned(kept)), Some(Generic::Question));
+        }
+        for text in [
+            "火鍋🍲",
+            "什麼藥😂",
+            "什麼都好",
+            "什麼」",
+            "什麼、火鍋",
+            "什麼",
+            "",
+        ] {
+            assert_eq!(without_reaction(text), text);
+        }
+    }
+
+    #[test]
+    fn particles_are_told_apart_from_words() {
+        for word in ["啊", "好嗎", "了沒", "好不好啦"] {
+            assert!(is_particles(word), "{word}");
+        }
+        for word in ["好冷", "要", "拉麵", "QQ"] {
+            assert!(!is_particles(word), "{word}");
+        }
+    }
+
+    #[test]
+    fn typed_names_stay_as_they_are() {
+        for name in [
+            "我家牛排",
+            "大家樂",
+            "那家牛肉麵",
+            "這一鍋",
+            "不二家",
+            "幾分甜",
+            "正好鮮肉小籠湯包",
+            "好多蛋三明治",
+            "沙拉吧",
+            "吃到飽",
+        ] {
+            assert_eq!(parse_typed_options(name), Ok(strings(&[name])), "{name}");
+        }
+        assert_eq!(
+            parse_typed_options("我家牛排 貴族世家，西堤"),
+            Ok(strings(&["我家牛排", "貴族世家", "西堤"]))
+        );
+        assert_eq!(parse_typed_options("飯 麵"), Ok(strings(&["飯", "麵"])));
+    }
+
+    #[test]
+    fn typed_questions_and_repeats_are_tidied() {
+        assert_eq!(parse_typed_options("火鍋好嗎？"), Ok(strings(&["火鍋"])));
+        assert_eq!(
+            parse_typed_options("吃火鍋還是要吃拉麵呢"),
+            Ok(strings(&["火鍋", "拉麵"]))
+        );
+        assert_eq!(
+            parse_typed_options("IKEA ikea ＩＫＥＡ"),
+            Ok(strings(&["IKEA"]))
+        );
+        for text in ["", "  ", "什麼", "吃什麼？", "隨便", "飯"] {
+            assert_eq!(parse_typed_options(text), Ok(vec![]), "{text}");
+        }
+    }
+
+    #[test]
+    fn typed_names_are_refused_with_the_part_and_the_reason() {
+        let refused = |text: &str| {
+            let refused = parse_typed_options(text).unwrap_err();
+            (refused.name, refused.reason)
+        };
+        let long = "肉".repeat(MAX_FOOD_CHARS + 1);
+        assert_eq!(
+            refused(&format!("火鍋 {long}")),
+            (long, FoodRejection::TooLong)
+        );
+        assert_eq!(
+            refused("火鍋 晚餐吃什麼"),
+            ("晚餐吃什麼".to_owned(), FoodRejection::NotFood)
+        );
+        // Unsafe text is never called too long, because that name is echoed.
+        let mentions = "<@123456789012345678>".repeat(2);
+        assert_eq!(refused(&mentions).1, FoodRejection::UnsafeCharacter);
+        assert_eq!(refused("https:").1, FoodRejection::UnsafeCharacter);
     }
 
     #[test]
