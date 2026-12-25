@@ -270,6 +270,23 @@ async fn is_moderator(
     permissions.administrator() || permissions.manage_messages()
 }
 
+fn framework_options() -> poise::FrameworkOptions<BotState, Error> {
+    poise::FrameworkOptions {
+        commands: commands::all(),
+        event_handler: |framework, event| Box::pin(events::handle(framework, event)),
+        on_error: |error| Box::pin(commands::on_error(error)),
+        // Nothing the bot sends may ping anyone.
+        allowed_mentions: Some(serenity::CreateAllowedMentions::new()),
+        // Every command is a slash command. Otherwise a chat message that
+        // starts with the bot's mention is logged as an unknown command.
+        prefix_options: poise::PrefixFrameworkOptions {
+            mention_as_prefix: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
 /// Connects to Discord and runs until the process is asked to stop.
 pub async fn run(config: Config, data: FoodData, store: Store) -> Result<(), Error> {
     let intents = serenity::GatewayIntents::GUILDS
@@ -281,14 +298,7 @@ pub async fn run(config: Config, data: FoodData, store: Store) -> Result<(), Err
     let dev_guild_id = config.dev_guild_id.map(serenity::GuildId::new);
 
     let framework = poise::Framework::builder()
-        .options(poise::FrameworkOptions {
-            commands: commands::all(),
-            event_handler: |framework, event| Box::pin(events::handle(framework, event)),
-            on_error: |error| Box::pin(commands::on_error(error)),
-            // Nothing the bot sends may ping anyone.
-            allowed_mentions: Some(serenity::CreateAllowedMentions::new()),
-            ..Default::default()
-        })
+        .options(framework_options())
         .setup(move |ctx, ready, framework| {
             Box::pin(async move {
                 info!(user = %ready.user.name, guilds = ready.guilds.len(), "logged in");
@@ -347,5 +357,18 @@ async fn wait_for_shutdown_signal() {
     tokio::select! {
         () = ctrl_c => {}
         () = terminate => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_messages_never_reach_the_command_parser() {
+        let prefix = framework_options().prefix_options;
+        assert!(!prefix.mention_as_prefix);
+        assert_eq!(prefix.prefix, None);
+        assert!(prefix.additional_prefixes.is_empty());
     }
 }
