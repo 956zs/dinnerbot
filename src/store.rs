@@ -131,10 +131,7 @@ impl Store {
             return Err(EditError::Invalid);
         }
         let menu = &mut self.data.guilds.entry(guild_id).or_default().menu;
-        if menu
-            .iter()
-            .any(|existing| text::fold(existing) == text::fold(item))
-        {
+        if position(menu, item).is_some() {
             return Err(EditError::Duplicate);
         }
         if menu.len() >= MAX_MENU_ITEMS {
@@ -151,11 +148,7 @@ impl Store {
             .guilds
             .get_mut(&guild_id)
             .ok_or(EditError::Missing)?;
-        let index = settings
-            .menu
-            .iter()
-            .position(|existing| existing == item.trim())
-            .ok_or(EditError::Missing)?;
+        let index = position(&settings.menu, item.trim()).ok_or(EditError::Missing)?;
         settings.menu.remove(index);
         let remaining = settings.menu.len();
         self.prune_guild(guild_id);
@@ -174,10 +167,7 @@ impl Store {
             return Err(EditError::Invalid);
         }
         let avoid = &mut self.data.users.entry(user_id).or_default().avoid;
-        if avoid
-            .iter()
-            .any(|existing| text::fold(existing) == text::fold(keyword))
-        {
+        if position(avoid, keyword).is_some() {
             return Err(EditError::Duplicate);
         }
         if avoid.len() >= MAX_AVOID_KEYWORDS {
@@ -194,11 +184,7 @@ impl Store {
             .users
             .get_mut(&user_id)
             .ok_or(EditError::Missing)?;
-        let index = prefs
-            .avoid
-            .iter()
-            .position(|existing| existing == keyword.trim())
-            .ok_or(EditError::Missing)?;
+        let index = position(&prefs.avoid, keyword.trim()).ok_or(EditError::Missing)?;
         prefs.avoid.remove(index);
         let remaining = prefs.avoid.len();
         if remaining == 0 {
@@ -229,6 +215,12 @@ impl Store {
             self.data.guilds.remove(&guild_id);
         }
     }
+}
+
+/// Finds an entry, ignoring case and full-width letters.
+fn position(entries: &[String], wanted: &str) -> Option<usize> {
+    let wanted = text::fold(wanted);
+    entries.iter().position(|entry| text::fold(entry) == wanted)
 }
 
 fn write_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
@@ -326,7 +318,7 @@ mod tests {
             store.add_menu_item(GUILD, "ikea"),
             Err(EditError::Duplicate)
         );
-        store.remove_menu_item(GUILD, "IKEA").unwrap();
+        assert_eq!(store.remove_menu_item(GUILD, "ｉｋｅａ"), Ok(0));
         store.add_menu_item(GUILD, "火鍋").unwrap();
         assert_eq!(
             store.add_menu_item(GUILD, "火鍋"),
@@ -352,7 +344,7 @@ mod tests {
         assert_eq!(store.add_avoid(USER, "牛"), Err(EditError::Duplicate));
         assert_eq!(store.add_avoid(USER, "ikea"), Ok(3));
         assert_eq!(store.add_avoid(USER, "ＩＫＥＡ"), Err(EditError::Duplicate));
-        store.remove_avoid(USER, "ikea").unwrap();
+        assert_eq!(store.remove_avoid(USER, "ＩＫＥＡ"), Ok(2));
         assert_eq!(store.add_avoid(USER, "@here"), Err(EditError::Invalid));
         assert_eq!(
             store.add_avoid(USER, &"辣".repeat(MAX_KEYWORD_CHARS + 1)),
