@@ -1,5 +1,5 @@
-//! Slash commands. They reuse the chat parser's validation, so nothing a
-//! user types can make the bot echo mentions or markup.
+//! Slash commands. Names typed into them go through the same character check
+//! as chat, so nothing a user types can make the bot echo mentions or markup.
 
 use poise::serenity_prelude as serenity;
 use poise::CreateReply;
@@ -12,7 +12,7 @@ use crate::intent::Intent;
 use crate::ledger::ReplyRecord;
 use crate::meal::Meal;
 use crate::store::{EditError, MAX_AVOID_KEYWORDS, MAX_KEYWORD_CHARS, MAX_MENU_ITEMS};
-use crate::text::{self, MAX_FOOD_CHARS, MAX_OPTIONS};
+use crate::text::{self, FoodRejection, Refused, MAX_FOOD_CHARS, MAX_OPTIONS};
 use crate::vote::{self, Vote};
 
 pub fn all() -> Vec<poise::Command<BotState, Error>> {
@@ -97,22 +97,37 @@ pub async fn dinner(
     meal: Option<MealChoice>,
 ) -> Result<(), Error> {
     let meal = meal.map(Meal::from);
-    // Split before cleaning so "火鍋 拉麵" becomes a choice, not one food.
-    let options = text::parse_options(food.as_deref().unwrap_or_default());
-    let intent = match options {
+    let mut options = match text::parse_typed_options(food.as_deref().unwrap_or_default()) {
+        Ok(options) => options,
+        Err(refused) => return reply_privately(ctx, &refusal(&refused)).await,
+    };
+    let intent = match options.len() {
         // Nothing, "什麼" or "隨便": just pick something.
-        Ok(options) if options.is_empty() => Intent::Recommend { meal },
-        Ok(mut options) if options.len() == 1 => Intent::Judge {
+        0 => Intent::Recommend { meal },
+        1 => Intent::Judge {
             food: options.remove(0),
             meal,
         },
-        Ok(options) if options.len() <= MAX_OPTIONS => Intent::Choose { options, meal },
-        _ => {
-            return reply_privately(ctx, "這個我判斷不了，換個食物名稱試試。只能用文字和數字。")
-                .await
-        }
+        2..=MAX_OPTIONS => Intent::Choose { options, meal },
+        _ => return reply_privately(ctx, &too_many_options()).await,
     };
     send_answer(ctx, &intent).await
+}
+
+fn too_many_options() -> String {
+    format!("選項太多了，最多 {MAX_OPTIONS} 個。")
+}
+
+/// Why a typed name was refused. The name is shown only when it is safe.
+fn refusal(refused: &Refused) -> String {
+    let name = &refused.name;
+    match refused.reason {
+        FoodRejection::UnsafeCharacter => "名稱只能用文字和數字，不能有 @、連結或符號。".to_owned(),
+        FoodRejection::TooLong => format!("「{name}」太長了，最多 {MAX_FOOD_CHARS} 個字。"),
+        FoodRejection::Empty | FoodRejection::Generic | FoodRejection::NotFood => {
+            format!("「{name}」我判斷不了，換個名稱試試。")
+        }
+    }
 }
 
 /// Let the 8-ball pick one of your options
@@ -130,7 +145,7 @@ pub async fn choose(
     #[max_length = 200]
     options: String,
 ) -> Result<(), Error> {
-    match text::parse_options(&options) {
+    match text::parse_typed_options(&options) {
         Ok(options) if (2..=MAX_OPTIONS).contains(&options.len()) => {
             send_answer(
                 ctx,
@@ -144,14 +159,12 @@ pub async fn choose(
         Ok(options) if options.len() < 2 => {
             reply_privately(ctx, "至少給我兩個不一樣的選項。").await
         }
-        Ok(_) => reply_privately(ctx, &format!("選項太多了，最多 {MAX_OPTIONS} 個。")).await,
-        Err(_) => reply_privately(ctx, OPTIONS_INVALID).await,
+        Ok(_) => reply_privately(ctx, &too_many_options()).await,
+        Err(refused) => reply_privately(ctx, &refusal(&refused)).await,
     }
 }
 
 const ALREADY_VOTING: &str = "這個頻道已經有揪團在投票了，等它結束再開。";
-
-const OPTIONS_INVALID: &str = "有選項我判斷不了，只能用文字和數字，不能有 @、連結或符號。";
 
 /// Start a group vote on where to eat
 #[poise::command(
@@ -198,13 +211,13 @@ pub async fn vote(
         .unwrap_or(vote::DEFAULT_MINUTES)
         .clamp(vote::MIN_MINUTES, vote::MAX_MINUTES);
     let candidates = match options.as_deref() {
-        Some(raw) => match text::parse_options(raw) {
+        Some(raw) => match text::parse_typed_options(raw) {
             Ok(options) if options.len() > vote::MAX_OPTIONS => {
                 let text = format!("揪團最多 {} 個選項。", vote::MAX_OPTIONS);
                 return reply_privately(ctx, &text).await;
             }
             Ok(options) => options,
-            Err(_) => return reply_privately(ctx, OPTIONS_INVALID).await,
+            Err(refused) => return reply_privately(ctx, &refusal(&refused)).await,
         },
         None => {
             let count = count
@@ -702,6 +715,30 @@ mod tests {
         for command in commands {
             check_command(command, "");
         }
+    }
+
+    #[test]
+    fn every_built_in_food_can_be_asked_about() {
+        let data = crate::data::FoodData::embedded().unwrap();
+        for food in data.categories.iter().flat_map(|category| &category.foods) {
+            let options = text::parse_typed_options(food);
+            if food == "冰箱裡那盒不知道是什麼的東西" {
+                // A question word inside a name is refused like in chat.
+                assert_eq!(options.unwrap_err().reason, FoodRejection::NotFood);
+            } else {
+                assert_eq!(options, Ok(vec![food.clone()]));
+            }
+        }
+    }
+
+    #[test]
+    fn refusals_name_the_part_unless_it_is_unsafe() {
+        let refuse = |typed: &str| refusal(&text::parse_typed_options(typed).unwrap_err());
+        let long = "肉".repeat(MAX_FOOD_CHARS + 1);
+        let too_long = refuse(&format!("火鍋 {long}"));
+        assert!(too_long.contains(&long) && too_long.contains("最多 16 個字"));
+        assert!(refuse("火鍋 感冒藥").contains("感冒藥"));
+        assert!(!refuse("火鍋 @everyone").contains("everyone"));
     }
 
     #[test]
