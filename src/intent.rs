@@ -12,6 +12,10 @@ use crate::text::{self, Generic, MAX_OPTIONS};
 /// Messages longer than this are conversation, not a dinner question.
 pub const MAX_MESSAGE_CHARS: usize = 120;
 
+/// Longest dish that may follow a shop after a space: "Costco 熱狗". Longer
+/// words are sentences that mention food: "KFC 附近新開的拉麵店".
+const MAX_DISH_CHARS: usize = 6;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Intent {
     /// "晚餐吃什麼？": pick something.
@@ -188,10 +192,11 @@ fn continues(text: &str, words: &[&str]) -> bool {
     text::ends_with_separator(text)
         || text::starts_with_separator(word)
         || text::is_particles(word)
-        // "Pizza Hut", but not "KFC XD".
-        || (text.ends_with(is_latin)
-            && word.starts_with(is_latin)
-            && !text::starts_with_reaction(word))
+        // "Pizza Hut", "MOS 漢堡", "韓式 炸雞" and "巷口的 牛肉麵", but not
+        // "KFC XD" or "KFC 七點集合".
+        || (text.ends_with(|c: char| is_latin(c) || c == '式' || c == '的')
+            && ((word.starts_with(is_latin) && !text::starts_with_reaction(word))
+                || starts_with_dish(word)))
         // "吃什麼 都好" is no question, and "吃火鍋 拉麵 哪個好" none about 火鍋.
         || (is_open && word.starts_with('都'))
         || (!is_open
@@ -200,6 +205,19 @@ fn continues(text: &str, words: &[&str]) -> bool {
                 .iter()
                 .take_while(|word| !word.contains('吃'))
                 .any(|word| word.starts_with('哪')))
+}
+
+/// True for "漢堡" and "漢堡還是", but not for "一起吃便當" or "順便買便當".
+fn starts_with_dish(word: &str) -> bool {
+    text::split_options(word).first().is_some_and(|part| {
+        plain_food(part).is_some_and(|food| {
+            part.starts_with(&food)
+                && food.chars().count() <= MAX_DISH_CHARS
+                && !food.contains('買')
+                && text::looks_like_food(&food)
+                && text::validate_food(&food).is_ok()
+        })
+    })
 }
 
 /// Joins the first clause with those that go on listing options:
@@ -225,14 +243,36 @@ fn join_options(clauses: &[Clause]) -> Option<Clause> {
 fn lists_foods(clause: &str) -> bool {
     text::split_options(clause)
         .iter()
-        .map(|part| text::clean_food(part))
-        .filter(|part| part.cut || !part.text.is_empty())
-        .all(|part| {
-            !part.cut
-                && !part.text.contains('吃')
-                && strip_subject(&part.text) == part.text
-                && text::looks_like_food(&part.text)
+        .enumerate()
+        .all(|(index, part)| {
+            plain_food(part).is_some_and(|food| {
+                food.is_empty()
+                    || text::looks_like_food(&food)
+                    || text::is_latin_name(&food)
+                    // Only the first part has no separator in front of it.
+                    || (index > 0 && is_offered(part, &food))
+            })
         })
+}
+
+/// The food in a part that says nothing else, so not "你想吃別的" or
+/// "牛肉我買好了". Empty when there are only particles.
+fn plain_food(part: &str) -> Option<String> {
+    let cleaned = text::clean_food(part);
+    let food = cleaned.text;
+    let is_plain = !cleaned.cut
+        && !food.replace("吃到飽", "").contains('吃')
+        && (strip_subject(&food) == food || text::starts_with_known_name(&food));
+    is_plain.then_some(food)
+}
+
+/// True when 吃 introduces the food, so that it needs no hint: "要吃西堤",
+/// but not "吃完再說" or "想吃別的".
+fn is_offered(part: &str, food: &str) -> bool {
+    part.contains('吃')
+        && text::validate_food(food).is_ok()
+        && !starts_with_any(food, NON_QUESTION_AFTER)
+        && !ends_with_any(food, &["別的", "其他", "其他的"])
 }
 
 /// Returns the question in a clause and the meal it names, if any.
@@ -681,8 +721,48 @@ mod tests {
                 "{message}"
             );
         }
+        for (message, options) in [
+            ("晚餐要吃火鍋，還是 KFC？", ["火鍋", "KFC"]),
+            ("晚餐要吃火鍋，還是要吃KFC？", ["火鍋", "KFC"]),
+            ("晚餐吃火鍋，還是7-11", ["火鍋", "7-11"]),
+            ("晚餐要吃麥當勞，還是要吃全家", ["麥當勞", "全家"]),
+            ("晚餐吃義大利麵，還是必勝客", ["義大利麵", "必勝客"]),
+            ("晚餐吃火鍋，還是韓式", ["火鍋", "韓式"]),
+            ("晚餐吃火鍋，還是要吃西堤", ["火鍋", "西堤"]),
+            ("晚餐吃火鍋，還是我家牛排", ["火鍋", "我家牛排"]),
+            ("晚餐吃火鍋，還是吃到飽", ["火鍋", "吃到飽"]),
+            ("晚餐要吃火鍋 還是要吃泰式？", ["火鍋", "泰式"]),
+        ] {
+            assert_eq!(parse(message), choose(&options, dinner), "{message}");
+        }
+        assert_eq!(
+            parse("要吃麥當勞，還是要吃鼎泰豐？"),
+            choose(&["麥當勞", "鼎泰豐"], None)
+        );
+        for message in [
+            "晚餐吃火鍋，KFC，還是壽司",
+            "晚餐吃火鍋，KFC還是壽司",
+            "晚餐吃火鍋 KFC 還是 壽司",
+        ] {
+            assert_eq!(
+                parse(message),
+                choose(&["火鍋", "KFC", "壽司"], dinner),
+                "{message}"
+            );
+        }
         // What follows is no option, so the first food keeps its verdict.
         for message in [
+            "要不要吃火鍋，還是想吃別的",
+            "要不要吃火鍋，還是吃完再說",
+            "要不要吃火鍋，還是吃了再說",
+            "要不要吃火鍋，還是不吃",
+            "要不要吃火鍋，還是大家要吃KFC",
+            "要不要吃火鍋，還是全家出門",
+            "要不要吃火鍋，還是去外面",
+            "要不要吃火鍋，還是18點",
+            "要不要吃火鍋，還是18:00",
+            "要不要吃火鍋，還是QQ",
+            "要不要吃火鍋，想吃辣的，還是拉麵",
             "要不要吃火鍋，還是下次再說",
             "要不要吃火鍋，還是改天",
             "要不要吃火鍋，還是你想吃別的",
@@ -735,6 +815,43 @@ mod tests {
         ] {
             assert_eq!(parse(message), None, "{message}");
         }
+    }
+
+    #[test]
+    fn a_space_inside_a_name_does_not_end_it() {
+        let dinner = Some(Meal::Dinner);
+        for (message, options, meal) in [
+            ("要不要吃 MOS 漢堡 還是 KFC", ["MOS漢堡", "KFC"], None),
+            ("要不要吃 KFC 還是 MOS 漢堡", ["KFC", "MOS漢堡"], None),
+            (
+                "晚餐要吃 Costco 熱狗 還是 IKEA 肉丸",
+                ["Costco熱狗", "IKEA肉丸"],
+                dinner,
+            ),
+            ("晚餐 MOS 漢堡 還是 KFC", ["MOS漢堡", "KFC"], dinner),
+            ("今天要吃 A5 和牛 還是 火鍋", ["A5和牛", "火鍋"], None),
+        ] {
+            assert_eq!(parse(message), choose(&options, meal), "{message}");
+        }
+        for (message, food) in [
+            ("要不要吃 IKEA 肉丸", "IKEA肉丸"),
+            ("要不要吃 IKEA 肉丸好不好", "IKEA肉丸"),
+            ("要不要吃 韓式 炸雞", "韓式炸雞"),
+            ("要不要吃 韓式 BBQ", "韓式BBQ"),
+            ("要不要吃 巷口的 牛肉麵", "巷口的牛肉麵"),
+            ("要不要吃 KFC 七點集合", "KFC"),
+            ("要不要吃 KFC 有人要嗎", "KFC"),
+            ("要不要吃 KFC 外面在下雨", "KFC"),
+            ("要不要吃 KFC 要排隊嗎", "KFC"),
+            ("要不要吃 KFC 便當我吃膩了", "KFC"),
+            ("要不要吃 KFC 順便買便當", "KFC"),
+            ("要不要吃 KFC 附近新開的拉麵店", "KFC"),
+            ("要不要吃 7-11 泡菜燒肉飯糰", "7-11泡菜燒肉飯糰"),
+            ("要不要吃 KFC 明天吃火鍋", "KFC"),
+        ] {
+            assert_eq!(parse(message), judge(food, None), "{message}");
+        }
+        assert_eq!(parse("晚餐吃 7-11 便當"), judge("7-11便當", dinner));
     }
 
     #[test]
