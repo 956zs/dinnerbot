@@ -117,8 +117,17 @@ const PRONOUNS: &[&str] = &[
 /// Eaters the bot has no say about: "狗可以吃巧克力嗎", "誰要吃火鍋".
 #[rustfmt::skip]
 const OTHER_EATERS: &[&str] = &[
-    "誰", "狗", "貓", "貓咪", "牠", "寵物", "兔子", "倉鼠", "鸚鵡", "寶寶", "嬰兒", "小孩", "小朋友", "孕婦",
-    "懷孕",
+    "誰", "狗狗", "貓貓", "貓咪", "狗", "貓", "牠", "寵物", "兔子", "倉鼠", "鸚鵡",
+];
+
+/// Children get suggestions, "帶小孩吃什麼", but no verdict on one food:
+/// "寶寶可以吃蜂蜜嗎".
+const CHILDREN: &[&str] = &["寶寶", "嬰兒", "小孩", "小孩子", "小朋友"];
+
+/// Words besides verbs and time words that may stand between an eater and 吃.
+#[rustfmt::skip]
+const EATER_ADVERBS: &[&str] = &[
+    "真的", "到底", "平常", "一天", "是不是", "什麼時候", "幾個月", "幾歲", "多大", "也", "還", "都", "不",
 ];
 
 /// Something at hand, so "這個要不要吃" is not about what to eat next.
@@ -132,11 +141,14 @@ pub fn parse(content: &str) -> Option<Intent> {
     }
 
     let clauses = split_clauses(content);
+    // What is safe during a pregnancy (孕婦, 懷孕) is no question for an 8-ball.
+    let is_pregnancy = content.contains('孕');
     let (kind, meal) = (0..clauses.len()).find_map(|index| {
         join_options(&clauses[index..])
             .and_then(|list| parse_clause(&list))
             .filter(|(kind, _)| matches!(kind, Kind::Choose(_)))
             .or_else(|| parse_clause(&clauses[index]))
+            .filter(|(kind, _)| !(is_pregnancy && matches!(kind, Kind::Judge(_))))
     })?;
     Some(kind.into_intent(meal.or_else(|| Meal::detect(content))))
 }
@@ -285,7 +297,8 @@ fn parse_clause(clause: &Clause) -> Option<(Kind, Option<Meal>)> {
     text.match_indices('吃')
         .find_map(|(index, eat)| {
             let before = &text[..index];
-            let kind = parse_eat(before, &text[index + eat.len()..], clause.asked)?;
+            let kind = parse_eat(before, &text[index + eat.len()..], clause.asked)
+                .filter(|kind| !is_about_others(before, kind))?;
             // "今晚宵夜吃什麼" is about 宵夜, not about the evening.
             Some((kind, Meal::named(before).or_else(|| Meal::detect(&text))))
         })
@@ -296,7 +309,7 @@ fn parse_clause(clause: &Clause) -> Option<(Kind, Option<Meal>)> {
 fn parse_eat(before: &str, after: &str, asked: bool) -> Option<Kind> {
     // "在" is progressive, except at the end of "現在".
     let describes = ends_with_any(before, NON_QUESTION_BEFORE) && !ends_with_any(before, DAY_WORDS);
-    if describes || starts_with_any(after, NON_QUESTION_AFTER) || is_about_others(before) {
+    if describes || starts_with_any(after, NON_QUESTION_AFTER) {
         return None;
     }
 
@@ -346,16 +359,22 @@ fn parse_eat(before: &str, after: &str, asked: bool) -> Option<Kind> {
     }
 }
 
-/// True when the eater right before 吃 is an animal, a baby or 誰.
-fn is_about_others(before: &str) -> bool {
-    let mut subject = before;
-    while let Some(rest) = [CHOICE_QUESTIONS, MODALS, HELPER_VERBS, DAY_WORDS]
-        .iter()
-        .find_map(|words| strip_suffix_any(subject, words))
-    {
-        subject = rest;
+/// True when the eater named before 吃 is not someone to answer for.
+fn is_about_others(before: &str, kind: &Kind) -> bool {
+    let verbs = [CHOICE_QUESTIONS, MODALS, HELPER_VERBS, EATER_ADVERBS];
+    let times = [DAY_WORDS, MEAL_WORDS];
+    let subject = strip_suffixes(before, &[&verbs[..], &times[..]].concat());
+    if matches!(kind, Kind::Judge(_)) {
+        return ends_with_any(subject, OTHER_EATERS) || ends_with_any(subject, CHILDREN);
     }
-    ends_with_any(subject, OTHER_EATERS)
+    // A time word may start a new thought: "剛遛完狗 晚餐吃什麼" is for people,
+    // "我家的狗晚餐吃什麼" is not.
+    ends_with_any(strip_suffixes(before, &verbs), OTHER_EATERS)
+        || strip_suffix_any(subject, OTHER_EATERS).is_some_and(|owner| {
+            strip_subject(owner)
+                .trim_matches(['家', '裡', '的', '這', '隻', '小'])
+                .is_empty()
+        })
 }
 
 /// True when 吃 with nothing after it still asks what to eat: "要不要吃？",
@@ -440,6 +459,15 @@ fn strip_prefix_any<'a>(text: &'a str, prefixes: &[&str]) -> &'a str {
         .iter()
         .find_map(|prefix| text.strip_prefix(prefix))
         .unwrap_or(text)
+}
+
+/// Removes words from the lists until none of them is at the end.
+fn strip_suffixes<'a>(text: &'a str, lists: &[&[&str]]) -> &'a str {
+    let mut rest = text;
+    while let Some(shorter) = lists.iter().find_map(|words| strip_suffix_any(rest, words)) {
+        rest = shorter;
+    }
+    rest
 }
 
 fn strip_suffix_any<'a>(text: &'a str, suffixes: &[&str]) -> Option<&'a str> {
@@ -855,6 +883,32 @@ mod tests {
     }
 
     #[test]
+    fn meals_with_children_get_suggestions() {
+        for message in [
+            "帶小孩吃什麼",
+            "今天帶小孩要吃什麼",
+            "小朋友今天吃什麼",
+            "家裡有小孩可以吃什麼",
+            "孕婦今天吃什麼",
+        ] {
+            assert_eq!(parse(message), recommend(None), "{message}");
+        }
+        let dinner = Some(Meal::Dinner);
+        assert_eq!(parse("小孩晚餐吃什麼"), recommend(dinner));
+        assert_eq!(parse("帶小孩出門要吃什麼"), recommend(None));
+        assert_eq!(
+            parse("帶小孩要吃火鍋還是壽司"),
+            choose(&["火鍋", "壽司"], None)
+        );
+        assert_eq!(parse("帶小孩出門要吃火鍋嗎"), judge("火鍋", None));
+        // An animal in an earlier thought is not the one who eats.
+        for message in ["剛遛完狗 晚餐吃什麼", "好想養貓 今天晚餐吃什麼"] {
+            assert_eq!(parse(message), recommend(dinner), "{message}");
+        }
+        assert_eq!(parse("剛遛完狗 今天吃什麼"), recommend(None));
+    }
+
+    #[test]
     fn talk_about_others_and_things_at_hand_stays_quiet() {
         for message in [
             "這個可以吃嗎？",
@@ -872,7 +926,25 @@ mod tests {
             "狗可以吃巧克力嗎",
             "我家狗今天可不可以吃葡萄",
             "貓可以吃洋蔥嗎？",
+            "狗晚餐可以吃巧克力嗎",
+            "狗也可以吃葡萄嗎",
+            "狗真的可以吃葡萄嗎",
+            "狗到底可不可以吃巧克力",
+            "狗不可以吃巧克力嗎",
+            "狗狗一天可以吃蘋果嗎",
+            "狗可以吃什麼",
+            "我家的狗晚餐吃什麼",
+            "小狗今天要吃雞肉還是牛肉",
+            "誰晚餐要吃火鍋",
+            "寶寶可以吃蜂蜜嗎",
+            "寶寶真的可以吃蜂蜜嗎",
+            "寶寶幾個月可以吃蜂蜜",
+            "小孩晚餐可以吃生魚片嗎",
             "孕婦可以吃生魚片嗎",
+            "孕婦晚餐可以吃生魚片嗎",
+            "懷孕的人可以吃生魚片嗎",
+            "懷孕的時候可以吃生魚片嗎",
+            "我懷孕了，可以吃生魚片嗎",
             "你愛吃不吃",
         ] {
             assert_eq!(parse(message), None, "{message}");
