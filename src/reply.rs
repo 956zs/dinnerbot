@@ -4,6 +4,7 @@ use crate::data::{self, FoodData, MenuMode, PickRules, FOOD_PLACEHOLDER};
 use crate::intent::Intent;
 use crate::meal::Meal;
 use crate::rng::{self, stable_hash, RandomSource, SplitMix64};
+use crate::text;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mood {
@@ -120,7 +121,7 @@ pub fn judge(data: &FoodData, food: &str, asker: Asker, avoid: &[String]) -> Str
     if let Some(keyword) = data::avoided_keyword(food, avoid) {
         return format!("你不是說不吃{keyword}嗎？{food}還是算了吧。");
     }
-    let mut fate = fate_rng("judge", asker, &[&food.to_lowercase()]);
+    let mut fate = fate_rng("judge", asker, &[&text::fold(food)]);
     let mood = pick_mood(&mut fate, &VERDICT_MOODS);
     fill(pick_template(&mut fate, templates(data, mood)), food)
 }
@@ -142,8 +143,8 @@ pub fn choose(data: &FoodData, options: &[String], asker: Asker, avoid: &[String
         edible
     };
     // Sorted so "火鍋還是拉麵" and "拉麵還是火鍋" share a fate.
-    sorted.sort_by_key(|option| option.to_lowercase());
-    let key: Vec<String> = sorted.iter().map(|option| option.to_lowercase()).collect();
+    sorted.sort_by_key(|option| text::fold(option));
+    let key: Vec<String> = sorted.iter().map(|option| text::fold(option)).collect();
     let key: Vec<&str> = key.iter().map(String::as_str).collect();
 
     let mut fate = fate_rng("choose", asker, &key);
@@ -247,6 +248,23 @@ mod tests {
         let first = judge(&data, "火鍋", ASKER, &[]);
         assert_eq!(first, judge(&data, "火鍋", ASKER, &[]));
         assert!(first.contains("火鍋"));
+    }
+
+    #[test]
+    fn fate_ignores_case_and_width() {
+        let data = data();
+        for day in 0..60 {
+            let asker = Asker { day, ..ASKER };
+            assert_eq!(
+                judge(&data, "85度C", asker, &[]),
+                judge(&data, "８５度ｃ", asker, &[]).replace("８５度ｃ", "85度C")
+            );
+            assert_eq!(
+                choose(&data, &strings(&["IKEA", "火鍋"]), asker, &[]),
+                choose(&data, &strings(&["火鍋", "ｉｋｅａ"]), asker, &[])
+                    .replace("ｉｋｅａ", "IKEA")
+            );
+        }
     }
 
     #[test]
