@@ -30,6 +30,9 @@ const MEAL_KEYWORDS: &[(&str, Meal)] = &[
     ("半夜", Meal::LateNight),
 ];
 
+/// The keywords that name a time of day rather than a meal.
+const TIMES_OF_DAY: &[&str] = &["早上", "中午", "晚上", "今晚", "半夜"];
+
 impl Meal {
     pub const ALL: [Meal; 4] = [Meal::Breakfast, Meal::Lunch, Meal::Dinner, Meal::LateNight];
 
@@ -49,6 +52,16 @@ impl Meal {
             .iter()
             .filter_map(|(keyword, meal)| text.find(keyword).map(|index| (index, *meal)))
             .min_by_key(|(index, _)| *index)
+            .map(|(_, meal)| meal)
+    }
+
+    /// Finds the last meal called by its name, as in "今晚宵夜".
+    pub fn named(text: &str) -> Option<Meal> {
+        MEAL_KEYWORDS
+            .iter()
+            .filter(|(keyword, _)| !TIMES_OF_DAY.contains(keyword))
+            .filter_map(|(keyword, meal)| text.rfind(keyword).map(|index| (index, *meal)))
+            .max_by_key(|(index, _)| *index)
             .map(|(_, meal)| meal)
     }
 
@@ -106,6 +119,15 @@ mod tests {
     #[test]
     fn detect_prefers_the_earliest_keyword() {
         assert_eq!(Meal::detect("中午還是晚上"), Some(Meal::Lunch));
+    }
+
+    #[test]
+    fn named_ignores_times_of_day() {
+        assert_eq!(Meal::named("今晚宵夜"), Some(Meal::LateNight));
+        assert_eq!(Meal::named("早餐沒吃晚餐"), Some(Meal::Dinner));
+        assert_eq!(Meal::named("早午餐"), Some(Meal::Lunch));
+        assert_eq!(Meal::named("中午還是晚上"), None);
+        assert_eq!(Meal::named(""), None);
     }
 
     #[test]
