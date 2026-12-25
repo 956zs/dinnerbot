@@ -530,13 +530,19 @@ const HELP: &str = "直接在聊天裡問就可以：
 - /忌口：設定不吃的東西，推薦時自動避開";
 
 fn autocomplete(items: Vec<String>, partial: &str) -> serenity::CreateAutocompleteResponse {
-    let choices = items
-        .into_iter()
-        .filter(|item| item.contains(partial.trim()))
-        .take(25)
+    let choices = matching(items, partial)
         .map(|item| serenity::AutocompleteChoice::new(item.clone(), item))
         .collect();
     serenity::CreateAutocompleteResponse::new().set_choices(choices)
+}
+
+/// The entries that contain what was typed so far, at most the 25 Discord shows.
+fn matching(items: Vec<String>, partial: &str) -> impl Iterator<Item = String> {
+    let partial = text::fold(partial.trim());
+    items
+        .into_iter()
+        .filter(move |item| text::fold(item).contains(&partial))
+        .take(25)
 }
 
 fn asking(ctx: Context<'_>) -> Asking {
@@ -696,6 +702,19 @@ mod tests {
         for command in commands {
             check_command(command, "");
         }
+    }
+
+    #[test]
+    fn autocomplete_ignores_case_and_width() {
+        let items = || vec!["IKEA肉丸".to_owned(), "火鍋".to_owned()];
+        for partial in ["ikea", " IK ", "ｉｋ"] {
+            let found: Vec<String> = matching(items(), partial).collect();
+            assert_eq!(found, ["IKEA肉丸"], "{partial}");
+        }
+        assert_eq!(matching(items(), "").count(), 2);
+        assert_eq!(matching(items(), "壽司").count(), 0);
+        let many = (0..30).map(|n| format!("菜{n}")).collect();
+        assert_eq!(matching(many, "菜").count(), 25);
     }
 
     #[test]
