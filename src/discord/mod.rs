@@ -6,11 +6,12 @@ mod events;
 mod votes;
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use poise::serenity_prelude as serenity;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::clock::LocalTime;
 use crate::config::Config;
@@ -46,6 +47,9 @@ pub(crate) struct ActiveVote {
 }
 
 type Votes = Arc<Mutex<HashMap<u64, ActiveVote>>>;
+
+/// Longest wait for a clean disconnect; closing one shard may take 5 seconds.
+const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// Appended to replies when a change could not be written to disk.
 const SAVE_FAILED: &str = "\n（不過存檔失敗，Bot 重開後這個變更會不見，請通知管理員。）";
@@ -325,14 +329,31 @@ pub async fn run(config: Config, data: FoodData, store: Store) -> Result<(), Err
         .await?;
 
     let shard_manager = client.shard_manager.clone();
-    tokio::spawn(async move {
-        wait_for_shutdown_signal().await;
+    until_stopped(client.start(), wait_for_shutdown_signal(), async {
         info!("shutting down");
         shard_manager.shutdown_all().await;
-    });
-
-    client.start().await?;
+    })
+    .await?;
     Ok(())
+}
+
+/// Runs the connection until it ends or `stop` is asked for. While no shard
+/// is connected the connection never ends by itself, so `disconnect` gets a
+/// few seconds and then the bot stops either way.
+async fn until_stopped<E>(
+    connection: impl Future<Output = Result<(), E>>,
+    stop: impl Future<Output = ()>,
+    disconnect: impl Future<Output = ()>,
+) -> Result<(), E> {
+    tokio::select! {
+        result = connection => result,
+        () = stop => {
+            if tokio::time::timeout(DISCONNECT_TIMEOUT, disconnect).await.is_err() {
+                warn!("stopped without a clean disconnect");
+            }
+            Ok(())
+        }
+    }
 }
 
 async fn wait_for_shutdown_signal() {
@@ -363,6 +384,19 @@ async fn wait_for_shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stopping_does_not_wait_for_a_connection() {
+        let offline = std::future::pending::<Result<(), Error>>();
+        assert!(until_stopped(offline, async {}, async {}).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_failed_connection_is_reported() {
+        let failed = async { Err("refused") };
+        let result = until_stopped(failed, std::future::pending(), async {}).await;
+        assert_eq!(result, Err("refused"));
+    }
 
     #[test]
     fn chat_messages_never_reach_the_command_parser() {
