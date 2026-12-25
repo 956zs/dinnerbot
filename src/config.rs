@@ -1,8 +1,11 @@
 //! Runtime settings read from environment variables (and `.env`).
 
 use std::fmt;
+use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
+
+use tracing::warn;
 
 const DEFAULT_COOLDOWN_SECS: u64 = 3;
 const MAX_COOLDOWN_SECS: u64 = 3_600;
@@ -40,6 +43,7 @@ impl fmt::Debug for Config {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigError {
+    MalformedEnvFile,
     MissingToken,
     Invalid {
         name: &'static str,
@@ -50,6 +54,13 @@ pub enum ConfigError {
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            ConfigError::MalformedEnvFile => {
+                write!(
+                    f,
+                    "a line in .env (here or in a parent folder) cannot be read: \
+                     check its quotes, spaces and \"=\""
+                )
+            }
             ConfigError::MissingToken => {
                 write!(
                     f,
@@ -62,6 +73,24 @@ impl fmt::Display for ConfigError {
 }
 
 impl std::error::Error for ConfigError {}
+
+/// Decides whether the bot may start after `.env` was loaded.
+///
+/// No file, or one that cannot be opened, is fine: the variables may come
+/// from the environment. A malformed line is not, because everything below it
+/// is left out. The library's own message quotes the file, so it is dropped.
+pub fn check_env_file<T>(loaded: Result<T, dotenvy::Error>) -> Result<(), ConfigError> {
+    match loaded {
+        Ok(_) => Ok(()),
+        Err(dotenvy::Error::Io(error)) if error.kind() != io::ErrorKind::InvalidData => {
+            if error.kind() != io::ErrorKind::NotFound {
+                warn!(%error, "could not open .env");
+            }
+            Ok(())
+        }
+        Err(_) => Err(ConfigError::MalformedEnvFile),
+    }
+}
 
 impl Config {
     pub fn from_env() -> Result<Self, ConfigError> {
@@ -194,6 +223,39 @@ mod tests {
                 matches!(result, Err(ConfigError::Invalid { name: n, .. }) if n == name),
                 "{name}={value}"
             );
+        }
+    }
+
+    fn load(contents: &[u8]) -> Result<(), ConfigError> {
+        let lines: Result<Vec<_>, _> = dotenvy::from_read_iter(contents).collect();
+        check_env_file(lines)
+    }
+
+    #[test]
+    fn a_malformed_env_file_stops_the_bot_without_quoting_it() {
+        for contents in [
+            "DISCORD_TOKEN: super-secret\n",
+            "DISCORD_TOKEN=\"super-secret\nCOOLDOWN_SECS=3\n",
+            "DISCORD_TOKEN=super-secret from the portal\n",
+            "DISCORD_TOKEN=super-secret\nDINNERBOT_DATA=/home/me/my menu.json\n",
+        ] {
+            let error = load(contents.as_bytes()).unwrap_err();
+            assert_eq!(error, ConfigError::MalformedEnvFile, "{contents}");
+            assert!(!format!("{error} {error:?}").contains("super-secret"));
+        }
+        assert_eq!(
+            load(b"COOLDOWN_SECS=\xff\n"),
+            Err(ConfigError::MalformedEnvFile)
+        );
+    }
+
+    #[test]
+    fn a_good_missing_or_unreadable_env_file_does_not_stop_the_bot() {
+        assert_eq!(load(b"DISCORD_TOKEN=\"abc\" # note\n"), Ok(()));
+        assert_eq!(load(b""), Ok(()));
+        for kind in [io::ErrorKind::NotFound, io::ErrorKind::PermissionDenied] {
+            let loaded: Result<(), _> = Err(dotenvy::Error::Io(kind.into()));
+            assert_eq!(check_env_file(loaded), Ok(()), "{kind:?}");
         }
     }
 

@@ -1,9 +1,9 @@
 use std::process::ExitCode;
 
-use dinnerbot::config::Config;
+use dinnerbot::config::{check_env_file, Config};
 use dinnerbot::data::FoodData;
 use dinnerbot::store::Store;
-use tracing::{error, info, warn};
+use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -14,14 +14,8 @@ async fn main() -> ExitCode {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
-    if let Err(error) = env_file {
-        // No .env is fine when the variables come from the environment.
-        if !error.not_found() {
-            warn!(%error, "could not read .env");
-        }
-    }
 
-    let config = match Config::from_env() {
+    let config = match check_env_file(env_file).and_then(|()| Config::from_env()) {
         Ok(config) => config,
         Err(error) => {
             error!("{error}");
