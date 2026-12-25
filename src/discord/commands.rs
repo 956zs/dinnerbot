@@ -533,7 +533,7 @@ pub async fn help(ctx: Context<'_>) -> Result<(), Error> {
 const HELP: &str = "直接在聊天裡問就可以：
 - 推薦：「晚餐吃什麼」「宵夜要吃啥」
 - 判斷：「要不要吃火鍋」「今天吃拉麵嗎」（同一天問同一道，答案不變）
-- 二選一：「火鍋還是拉麵」「晚餐吃壽司還是咖哩」
+- 二選一：「晚餐火鍋還是拉麵」「晚餐吃壽司還是咖哩」
 推薦下面有「再抽一次」，按 ❌ 可以收回回覆。
 
 斜線指令：
@@ -739,6 +739,20 @@ mod tests {
         assert!(too_long.contains(&long) && too_long.contains("最多 16 個字"));
         assert!(refuse("火鍋 感冒藥").contains("感冒藥"));
         assert!(!refuse("火鍋 @everyone").contains("everyone"));
+    }
+
+    #[test]
+    fn examples_in_the_help_text_get_an_answer() {
+        let examples: Vec<&str> = HELP
+            .lines()
+            .filter(|line| line.starts_with("- ") && line.contains("：「"))
+            .flat_map(|line| line.split('「').skip(1))
+            .filter_map(|quoted| quoted.split('」').next())
+            .collect();
+        assert_eq!(examples.len(), 6);
+        for example in examples {
+            assert!(crate::intent::parse(example).is_some(), "{example}");
+        }
     }
 
     #[test]
