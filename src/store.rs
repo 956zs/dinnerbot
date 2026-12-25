@@ -24,6 +24,7 @@ pub const MAX_AVOID_KEYWORDS: usize = 20;
 pub const MAX_KEYWORD_CHARS: usize = 8;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GuildSettings {
     #[serde(default)]
     pub menu: Vec<String>,
@@ -32,12 +33,14 @@ pub struct GuildSettings {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UserPrefs {
     #[serde(default)]
     pub avoid: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StoreData {
     #[serde(default)]
     guilds: BTreeMap<u64, GuildSettings>,
@@ -92,8 +95,9 @@ impl Store {
         }
     }
 
-    /// Loads the state file. A missing file means an empty store; a broken
-    /// file is an error, so it is never silently overwritten.
+    /// Loads the state file. A missing file means an empty store. A broken
+    /// file, or one with sections this version does not know, is an error, so
+    /// it is never silently overwritten.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, StoreError> {
         let path = path.into();
         let data = match std::fs::read_to_string(&path) {
@@ -401,8 +405,22 @@ mod tests {
         assert!(Store::open(&path).unwrap().avoid_list(USER).is_empty());
 
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, "{ not json").unwrap();
-        assert!(matches!(Store::open(&path), Err(StoreError::Parse(..))));
+        for contents in [
+            "{ not json",
+            // Another file, or a misspelled section.
+            r#"{ "categories": [] }"#,
+            r#"{ "user": {} }"#,
+            r#"{ "guilds": { "1": { "menus": ["火鍋"] } } }"#,
+            r#"{ "users": { "2": { "avoids": ["牛"] } } }"#,
+        ] {
+            std::fs::write(&path, contents).unwrap();
+            assert!(
+                matches!(Store::open(&path), Err(StoreError::Parse(..))),
+                "{contents}"
+            );
+        }
+        std::fs::write(&path, r#"{ "users": { "2": { "avoid": ["牛"] } } }"#).unwrap();
+        assert_eq!(Store::open(&path).unwrap().avoid_list(USER), vec!["牛"]);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
