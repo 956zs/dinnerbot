@@ -302,7 +302,7 @@ fn parse_clause(clause: &Clause) -> Option<(Kind, Option<Meal>)> {
             // "今晚宵夜吃什麼" is about 宵夜, not about the evening.
             Some((kind, Meal::named(before).or_else(|| Meal::detect(&text))))
         })
-        .or_else(|| parse_meal_choice(&text).map(|kind| (kind, Meal::detect(&text))))
+        .or_else(|| parse_meal_choice(&text))
 }
 
 /// Interprets one "吃" given the text before and after it.
@@ -393,18 +393,34 @@ fn asks_for_a_meal(before: &str, question: bool) -> bool {
 /// "晚餐火鍋還是拉麵": a choice question without 吃. It needs a meal word up
 /// front and at least one option that looks like a dish, so "今天下雨還是晴天"
 /// stays quiet.
-fn parse_meal_choice(text: &str) -> Option<Kind> {
+fn parse_meal_choice(text: &str) -> Option<(Kind, Option<Meal>)> {
     if !text::has_option_separator(text) {
         return None;
     }
 
-    let rest = strip_prefix_any(text, PRONOUNS);
-    let rest = strip_prefix_any(rest, DAY_WORDS);
-    let rest = MEAL_WORDS.iter().find_map(|word| rest.strip_prefix(word))?;
+    let mut rest = strip_prefix_any(text, PRONOUNS);
+    let mut names_a_meal = false;
+    while let Some((word, after)) = DAY_WORDS
+        .iter()
+        .chain(MEAL_WORDS)
+        .find_map(|word| Some((word, rest.strip_prefix(word)?)))
+        // "今晚早餐店還是超商" and "今晚中餐還是火鍋" offer these as options.
+        .filter(|(_, after)| !starts_with_any(after, &["店", "還是", "或"]))
+    {
+        names_a_meal |= MEAL_WORDS.contains(word);
+        rest = after;
+    }
+    if !names_a_meal {
+        return None;
+    }
+
+    let subject = &text[..text.len() - rest.len()];
     let rest = strip_prefix_any(rest, HELPER_VERBS);
     match verdict(text::parse_options(rest).ok()?)? {
         Kind::Choose(options) if options.iter().any(|option| text::looks_like_food(option)) => {
-            Some(Kind::Choose(options))
+            // "今晚宵夜" is about 宵夜, not about the evening.
+            let meal = Meal::named(subject).or_else(|| Meal::detect(text));
+            Some((Kind::Choose(options), meal))
         }
         _ => None,
     }
@@ -975,6 +991,33 @@ mod tests {
             ("晚餐，吃什麼", Meal::Dinner),
         ] {
             assert_eq!(parse(message), recommend(Some(meal)), "{message}");
+        }
+        for message in [
+            "今晚宵夜鹽酥雞還是滷味",
+            "今天晚上宵夜鹽酥雞還是滷味",
+            "今晚宵夜，鹽酥雞還是滷味",
+            "宵夜今天要鹽酥雞還是滷味",
+        ] {
+            assert_eq!(
+                parse(message),
+                choose(&["鹽酥雞", "滷味"], Some(Meal::LateNight)),
+                "{message}"
+            );
+        }
+        for (message, options) in [
+            ("今晚早餐店還是超商", ["早餐店", "超商"]),
+            ("今晚中餐還是火鍋", ["中餐", "火鍋"]),
+            ("晚餐大家樂還是火鍋", ["大家樂", "火鍋"]),
+            ("晚餐火鍋還是早餐店", ["火鍋", "早餐店"]),
+        ] {
+            assert_eq!(
+                parse(message),
+                choose(&options, Some(Meal::Dinner)),
+                "{message}"
+            );
+        }
+        for message in ["今天晚上看電影還是打球", "今晚泰式按摩還是看電影"] {
+            assert_eq!(parse(message), None, "{message}");
         }
     }
 
