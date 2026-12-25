@@ -3,6 +3,8 @@
 //! The parser works clause by clause and looks at every "吃" in a clause:
 //! the words before it say whether this is a question ("要不要", "晚餐"),
 //! and the words after it name the food, the options, or a question word.
+//! Clauses end at punctuation, and at a space once the food is named. A list
+//! of options may go on over several clauses: "吃火鍋，還是拉麵？".
 
 use crate::meal::Meal;
 use crate::text::{self, Generic, MAX_OPTIONS};
@@ -108,6 +110,16 @@ const PRONOUNS: &[&str] = &[
     "你們", "妳們", "我們", "他們", "大家", "你", "妳", "我", "他", "她", "那就", "那", "所以",
 ];
 
+/// Eaters the bot has no say about: "狗可以吃巧克力嗎", "誰要吃火鍋".
+#[rustfmt::skip]
+const OTHER_EATERS: &[&str] = &[
+    "誰", "狗", "貓", "貓咪", "牠", "寵物", "兔子", "倉鼠", "鸚鵡", "寶寶", "嬰兒", "小孩", "小朋友", "孕婦",
+    "懷孕",
+];
+
+/// Something at hand, so "這個要不要吃" is not about what to eat next.
+const THINGS_AT_HAND: &[&str] = &["這", "那個", "它"];
+
 /// Parses a message. Returns `None` when the message is not a food question.
 pub fn parse(content: &str) -> Option<Intent> {
     // Links make the message about something else, and must never be echoed.
@@ -115,11 +127,14 @@ pub fn parse(content: &str) -> Option<Intent> {
         return None;
     }
 
-    let message_meal = Meal::detect(content);
-    split_clauses(content).iter().find_map(|clause| {
-        parse_clause(clause)
-            .map(|kind| kind.into_intent(Meal::detect(&clause.text).or(message_meal)))
-    })
+    let clauses = split_clauses(content);
+    let (kind, meal) = (0..clauses.len()).find_map(|index| {
+        join_options(&clauses[index..])
+            .and_then(|list| parse_clause(&list))
+            .filter(|(kind, _)| matches!(kind, Kind::Choose(_)))
+            .or_else(|| parse_clause(&clauses[index]))
+    })?;
+    Some(kind.into_intent(meal.or_else(|| Meal::detect(content))))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,29 +146,97 @@ struct Clause {
 
 fn split_clauses(content: &str) -> Vec<Clause> {
     let mut clauses = Vec::new();
-    let mut current = String::new();
-
-    let mut push = |current: &mut String, asked: bool| {
-        if !current.is_empty() {
-            clauses.push(Clause {
-                text: std::mem::take(current),
-                asked,
-            });
+    for piece in content.split_inclusive(CLAUSE_SEPARATORS) {
+        let asked = piece.ends_with(['?', '？']);
+        let words: Vec<&str> = piece
+            .trim_end_matches(CLAUSE_SEPARATORS)
+            .split_whitespace()
+            .collect();
+        let mut text = String::new();
+        for (index, word) in words.iter().enumerate() {
+            if names_what_to_eat(&text) && !continues(&text, &words[index..]) {
+                clauses.push(Clause {
+                    text: std::mem::take(&mut text),
+                    asked: false,
+                });
+            }
+            text.push_str(word);
         }
-    };
-
-    for c in content.chars() {
-        if CLAUSE_SEPARATORS.contains(&c) {
-            push(&mut current, c == '?' || c == '？');
-        } else if !c.is_whitespace() {
-            current.push(c);
+        if !text.is_empty() {
+            clauses.push(Clause { text, asked });
         }
     }
-    push(&mut current, false);
     clauses
 }
 
-fn parse_clause(clause: &Clause) -> Option<Kind> {
+/// True when the text could be a whole question, so that the next word may
+/// be a new thought: "晚餐吃什麼 有人要一起嗎".
+fn names_what_to_eat(text: &str) -> bool {
+    match text.rsplit_once('吃') {
+        Some((_, after)) => !after.is_empty(),
+        None => text::has_option_separator(text),
+    }
+}
+
+/// True when the next words still belong to what stands before the space.
+fn continues(text: &str, words: &[&str]) -> bool {
+    let word = words[0];
+    let is_latin = |c: char| c.is_ascii_alphanumeric();
+    let is_open = text.rsplit_once('吃').is_some_and(|(_, after)| {
+        text::generic_kind(&text::clean_food(after).text) == Some(Generic::Question)
+    });
+    text::ends_with_separator(text)
+        || text::starts_with_separator(word)
+        || text::is_particles(word)
+        // "Pizza Hut", but not "KFC XD".
+        || (text.ends_with(is_latin)
+            && word.starts_with(is_latin)
+            && !text::starts_with_reaction(word))
+        // "吃什麼 都好" is no question, and "吃火鍋 拉麵 哪個好" none about 火鍋.
+        || (is_open && word.starts_with('都'))
+        || (!is_open
+            && !text::has_option_separator(text)
+            && words
+                .iter()
+                .take_while(|word| !word.contains('吃'))
+                .any(|word| word.starts_with('哪')))
+}
+
+/// Joins the first clause with those that go on listing options:
+/// "晚餐吃火鍋，還是拉麵", "晚餐吃火鍋，拉麵，或是壽司".
+fn join_options(clauses: &[Clause]) -> Option<Clause> {
+    let (first, rest) = clauses.split_first()?;
+    let mut text = first.text.clone();
+    let mut joined = None;
+    for clause in rest.iter().take_while(|clause| lists_foods(&clause.text)) {
+        text.push('，');
+        text.push_str(&clause.text);
+        if text::has_option_separator(&clause.text) {
+            joined = Some(Clause {
+                text: text.clone(),
+                asked: clause.asked,
+            });
+        }
+    }
+    joined
+}
+
+/// True for "拉麵" and "還是拉麵", but not for "還是下次再說" or "今天好冷".
+fn lists_foods(clause: &str) -> bool {
+    text::split_options(clause)
+        .iter()
+        .map(|part| text::clean_food(part))
+        .filter(|part| part.cut || !part.text.is_empty())
+        .all(|part| {
+            !part.cut
+                && !part.text.contains('吃')
+                && strip_subject(&part.text) == part.text
+                && text::looks_like_food(&part.text)
+        })
+}
+
+/// Returns the question in a clause and the meal it names, if any.
+fn parse_clause(clause: &Clause) -> Option<(Kind, Option<Meal>)> {
     let text = clause.text.replace("去吃", "吃").replace("來吃", "吃");
     if PAST_MARKERS.iter().any(|marker| text.contains(marker)) {
         return None;
@@ -161,22 +244,26 @@ fn parse_clause(clause: &Clause) -> Option<Kind> {
 
     text.match_indices('吃')
         .find_map(|(index, eat)| {
-            parse_eat(&text[..index], &text[index + eat.len()..], clause.asked)
+            let before = &text[..index];
+            let kind = parse_eat(before, &text[index + eat.len()..], clause.asked)?;
+            // "今晚宵夜吃什麼" is about 宵夜, not about the evening.
+            Some((kind, Meal::named(before).or_else(|| Meal::detect(&text))))
         })
-        .or_else(|| parse_meal_choice(&text))
+        .or_else(|| parse_meal_choice(&text).map(|kind| (kind, Meal::detect(&text))))
 }
 
 /// Interprets one "吃" given the text before and after it.
 fn parse_eat(before: &str, after: &str, asked: bool) -> Option<Kind> {
     // "在" is progressive, except at the end of "現在".
     let describes = ends_with_any(before, NON_QUESTION_BEFORE) && !ends_with_any(before, DAY_WORDS);
-    if describes || starts_with_any(after, NON_QUESTION_AFTER) {
+    if describes || starts_with_any(after, NON_QUESTION_AFTER) || is_about_others(before) {
         return None;
     }
 
     // "吃不吃火鍋" or "火鍋吃不吃".
     if let Some(rest) = after.strip_prefix("不吃") {
-        if starts_with_any(rest, NON_QUESTION_AFTER) {
+        // "你愛吃不吃" is a shrug.
+        if starts_with_any(rest, NON_QUESTION_AFTER) || before.ends_with('愛') {
             return None;
         }
         let target = if rest.is_empty() {
@@ -184,34 +271,64 @@ fn parse_eat(before: &str, after: &str, asked: bool) -> Option<Kind> {
         } else {
             rest
         };
-        return verdict(target);
+        return verdict(text::parse_options(target).ok()?);
     }
 
     if is_negated(before) {
         return None;
     }
 
-    let cleaned = text::clean_food(after);
-    if cleaned.completed {
+    let phrase = text::clean_phrase(text::without_reaction(after));
+    if phrase.completed {
         return None;
     }
 
-    let question = asked || cleaned.question;
-    let wants_verdict = asks_for_verdict(before) || (before.is_empty() && question);
-    if cleaned.text.is_empty() {
-        // "要不要吃？" with nothing after it: suggest something. But "吃很飽"
-        // only looks empty because the comment was cut off.
-        return (wants_verdict && !cleaned.cut).then_some(Kind::Recommend);
-    }
-    match text::generic_kind(&cleaned.text) {
-        Some(Generic::Question) => Some(Kind::Recommend),
+    let is_open = |part: &String| text::generic_kind(part) == Some(Generic::Question);
+    match phrase.parts.as_slice() {
+        // Nothing after it. But "吃很飽" only looks empty because the comment
+        // was cut off.
+        [] => (!phrase.cut && asks_for_a_meal(before, asked || phrase.question))
+            .then_some(Kind::Recommend),
+        [part] if is_open(part) => Some(Kind::Recommend),
         // "要不要吃飯" and "吃飯嗎" ask; "我要去吃飯" does not.
-        Some(Generic::Meal) => {
-            (ends_with_any(before, CHOICE_QUESTIONS) || question).then_some(Kind::Recommend)
+        [part] if text::is_generic(part) => {
+            let asks = ends_with_any(before, CHOICE_QUESTIONS) || asked || phrase.question;
+            asks.then_some(Kind::Recommend)
         }
-        None if wants_verdict => verdict(&cleaned.text),
-        None => None,
+        // "吃什麼，火鍋還是拉麵" asks as well.
+        parts => {
+            let question = asked || phrase.question || parts.iter().any(is_open);
+            (asks_for_verdict(before) || (before.is_empty() && question))
+                .then(|| phrase.options().ok())
+                .flatten()
+                .and_then(verdict)
+        }
     }
+}
+
+/// True when the eater right before 吃 is an animal, a baby or 誰.
+fn is_about_others(before: &str) -> bool {
+    let mut subject = before;
+    while let Some(rest) = [CHOICE_QUESTIONS, MODALS, HELPER_VERBS, DAY_WORDS]
+        .iter()
+        .find_map(|words| strip_suffix_any(subject, words))
+    {
+        subject = rest;
+    }
+    ends_with_any(subject, OTHER_EATERS)
+}
+
+/// True when 吃 with nothing after it still asks what to eat: "要不要吃？",
+/// "今天要吃嗎". Without a day or a meal, "可以吃嗎" is about something at hand.
+fn asks_for_a_meal(before: &str, question: bool) -> bool {
+    if let Some(rest) = strip_suffix_any(before, &["要不要", "該不該"]) {
+        return !THINGS_AT_HAND.iter().any(|thing| rest.contains(thing));
+    }
+    let names_a_time = MEAL_WORDS
+        .iter()
+        .chain(DAY_WORDS)
+        .any(|word| before.contains(word));
+    question && names_a_time && strip_subject(before).is_empty()
 }
 
 /// "晚餐火鍋還是拉麵": a choice question without 吃. It needs a meal word up
@@ -226,7 +343,7 @@ fn parse_meal_choice(text: &str) -> Option<Kind> {
     let rest = strip_prefix_any(rest, DAY_WORDS);
     let rest = MEAL_WORDS.iter().find_map(|word| rest.strip_prefix(word))?;
     let rest = strip_prefix_any(rest, HELPER_VERBS);
-    match verdict(&text::clean_food(rest).text)? {
+    match verdict(text::parse_options(rest).ok()?)? {
         Kind::Choose(options) if options.iter().any(|option| text::looks_like_food(option)) => {
             Some(Kind::Choose(options))
         }
@@ -235,8 +352,7 @@ fn parse_meal_choice(text: &str) -> Option<Kind> {
 }
 
 /// Builds a verdict for one food, or a choice for several.
-fn verdict(target: &str) -> Option<Kind> {
-    let mut options = text::parse_options(target).ok()?;
+fn verdict(mut options: Vec<String>) -> Option<Kind> {
     match options.len() {
         0 => None,
         1 => options.pop().map(Kind::Judge),
@@ -260,10 +376,7 @@ fn asks_for_verdict(before: &str) -> bool {
     if ends_with_any(before, MODALS) {
         return true;
     }
-    let trimmed = HELPER_VERBS
-        .iter()
-        .find_map(|verb| before.strip_suffix(verb))
-        .unwrap_or(before);
+    let trimmed = strip_suffix_any(before, HELPER_VERBS).unwrap_or(before);
     ends_with_any(trimmed, MEAL_WORDS) || ends_with_any(trimmed, DAY_WORDS)
 }
 
@@ -287,6 +400,10 @@ fn strip_prefix_any<'a>(text: &'a str, prefixes: &[&str]) -> &'a str {
         .iter()
         .find_map(|prefix| text.strip_prefix(prefix))
         .unwrap_or(text)
+}
+
+fn strip_suffix_any<'a>(text: &'a str, suffixes: &[&str]) -> Option<&'a str> {
+    suffixes.iter().find_map(|suffix| text.strip_suffix(suffix))
 }
 
 fn ends_with_any(text: &str, suffixes: &[&str]) -> bool {
@@ -499,6 +616,177 @@ mod tests {
             parse("今晚火鍋還是燒烤"),
             choose(&["火鍋", "燒烤"], Some(Meal::Dinner))
         );
+    }
+
+    #[test]
+    fn options_count_in_any_order() {
+        for (first, second) in [
+            ("麥當勞", "超商"),
+            ("火鍋", "好市多"),
+            ("火鍋", "我家牛排"),
+            ("飯", "麵"),
+        ] {
+            for (first, second) in [(first, second), (second, first)] {
+                assert_eq!(
+                    parse(&format!("晚餐吃{first}還是{second}")),
+                    choose(&[first, second], Some(Meal::Dinner))
+                );
+            }
+        }
+        assert_eq!(
+            parse("晚餐火鍋還是超商"),
+            choose(&["火鍋", "超商"], Some(Meal::Dinner))
+        );
+        assert_eq!(
+            parse("晚餐吃火鍋好還是拉麵好"),
+            choose(&["火鍋", "拉麵"], Some(Meal::Dinner))
+        );
+        for message in [
+            "要不要吃火鍋還是算了",
+            "要不要吃火鍋還是下次再說",
+            "要不要吃火鍋 還是好餓",
+            "要不要吃火鍋但是不知道去台北還是新竹",
+        ] {
+            assert_eq!(parse(message), judge("火鍋", None), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_list_of_options_may_span_clauses() {
+        let dinner = Some(Meal::Dinner);
+        for message in [
+            "晚餐要吃火鍋，還是拉麵？",
+            "晚餐要吃火鍋，還是要吃拉麵？",
+            "晚餐吃火鍋？還是拉麵？",
+            "晚餐吃火鍋 還是 拉麵 七點集合",
+            "晚餐火鍋，還是拉麵",
+            "晚餐吃什麼，火鍋還是拉麵？",
+            "好累喔，晚餐火鍋還是拉麵",
+        ] {
+            assert_eq!(
+                parse(message),
+                choose(&["火鍋", "拉麵"], dinner),
+                "{message}"
+            );
+        }
+        for message in [
+            "晚餐吃火鍋，拉麵還是壽司",
+            "晚餐吃火鍋，拉麵，還是壽司",
+            "晚餐吃火鍋，還是拉麵，或是壽司",
+            "晚餐吃火鍋 拉麵 還是 壽司",
+        ] {
+            assert_eq!(
+                parse(message),
+                choose(&["火鍋", "拉麵", "壽司"], dinner),
+                "{message}"
+            );
+        }
+        // What follows is no option, so the first food keeps its verdict.
+        for message in [
+            "要不要吃火鍋，還是下次再說",
+            "要不要吃火鍋，還是改天",
+            "要不要吃火鍋，還是你想吃別的",
+            "要不要吃火鍋，火鍋還是最棒的",
+            "要不要吃火鍋，牛肉我買好了，還是你們要去超市",
+            "要不要吃火鍋，好冷喔，還是拉麵",
+        ] {
+            assert_eq!(parse(message), judge("火鍋", None), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_space_ends_the_question() {
+        let dinner = Some(Meal::Dinner);
+        for message in [
+            "晚餐吃什麼 😂",
+            "晚餐吃什麼😂",
+            "晚餐吃什麼 <@123456789>",
+            "晚餐吃什麼<@123456789>",
+            "晚餐吃什麼 QQ",
+            "晚餐吃什麼XD",
+            "晚餐吃什麼 哈哈",
+            "晚餐吃什麼 有人要一起嗎",
+            "晚餐吃什麼 好呢",
+            "今天 晚餐 要 吃 什麼 啊",
+        ] {
+            assert_eq!(parse(message), recommend(dinner), "{message}");
+        }
+        for message in [
+            "要不要吃火鍋 七點集合",
+            "要不要吃火鍋 今天超冷",
+            "要不要吃火鍋 QQ",
+            "要不要吃 火鍋 @everyone",
+        ] {
+            assert_eq!(parse(message), judge("火鍋", None), "{message}");
+        }
+        assert_eq!(parse("要不要吃 Pizza Hut"), judge("PizzaHut", None));
+        assert_eq!(parse("要不要吃KFC XD"), judge("KFC", None));
+        assert_eq!(parse("昨天吃火鍋 今天吃什麼"), recommend(None));
+        for message in [
+            "吃什麼藥",
+            "吃什麼 都好",
+            "我不想 吃什麼",
+            "昨天 晚餐 吃什麼",
+            "今天吃飯 了嗎",
+            "要不要吃火鍋🍲",
+            "晚餐吃火鍋 哪家好",
+            "晚餐吃火鍋 拉麵 哪個好",
+            "他說「晚餐吃什麼」",
+        ] {
+            assert_eq!(parse(message), None, "{message}");
+        }
+    }
+
+    #[test]
+    fn talk_about_others_and_things_at_hand_stays_quiet() {
+        for message in [
+            "這個可以吃嗎？",
+            "這個能不能吃",
+            "這個要不要吃",
+            "過期的牛奶還可以吃嗎",
+            "可以吃嗎",
+            "我等等吃",
+            "我晚點吃",
+            "我要吃",
+            "我先洗澡晚點吃",
+            "誰要吃",
+            "誰要吃火鍋",
+            "有人要吃嗎",
+            "狗可以吃巧克力嗎",
+            "我家狗今天可不可以吃葡萄",
+            "貓可以吃洋蔥嗎？",
+            "孕婦可以吃生魚片嗎",
+            "你愛吃不吃",
+        ] {
+            assert_eq!(parse(message), None, "{message}");
+        }
+        assert_eq!(parse("要不要吃？"), recommend(None));
+        assert_eq!(parse("今天要吃嗎"), recommend(None));
+        assert_eq!(parse("晚餐要不要吃"), recommend(Some(Meal::Dinner)));
+        assert_eq!(
+            parse("家裡的貓好吵 晚餐吃什麼"),
+            recommend(Some(Meal::Dinner))
+        );
+        assert_eq!(
+            parse("聚餐要吃火鍋還是燒肉"),
+            choose(&["火鍋", "燒肉"], None)
+        );
+        assert_eq!(parse("下班要吃火鍋嗎"), judge("火鍋", None));
+        assert_eq!(parse("我覺得應該吃火鍋"), judge("火鍋", None));
+    }
+
+    #[test]
+    fn a_named_meal_beats_the_time_of_day() {
+        for (message, meal) in [
+            ("今晚宵夜吃什麼", Meal::LateNight),
+            ("今天晚上宵夜吃什麼", Meal::LateNight),
+            ("早上好 晚餐吃什麼", Meal::Dinner),
+            ("中午沒吃 晚餐吃什麼", Meal::Dinner),
+            ("中午吃什麼 晚餐再說", Meal::Lunch),
+            ("晚餐，吃什麼", Meal::Dinner),
+        ] {
+            assert_eq!(parse(message), recommend(Some(meal)), "{message}");
+        }
     }
 
     #[test]
